@@ -83,6 +83,10 @@ class _HostConsolePageState extends State<HostConsolePage> {
     'fw': 'N/A',
   };
 
+  bool _attachState = false;
+  double? _attachAdcThreshold;
+  double? _detachPressureThreshold;
+
   SerialPort? _port;
   StreamSubscription<Uint8List>? _readerSub;
 
@@ -344,6 +348,44 @@ class _HostConsolePageState extends State<HostConsolePage> {
       }
     }
 
+    final cfgKv = ProtocolCodec.parseKv(_status['cfg'] ?? '');
+    _attachAdcThreshold = _pickNumericValue(
+      kv,
+      cfgKv,
+      const <String>[
+        'attach_adc',
+        'adc_attach',
+        'attach_raw_th',
+        'raw_threshold',
+        'raw_th',
+        'adc_threshold',
+        'adc_th',
+      ],
+      fallback: _attachAdcThreshold,
+    );
+    _detachPressureThreshold = _pickNumericValue(
+      kv,
+      cfgKv,
+      const <String>[
+        'detach_v',
+        'detach_pressure',
+        'pressure_threshold',
+        'pressure_th',
+        'v_threshold',
+        'v_th',
+      ],
+      fallback: _detachPressureThreshold,
+    );
+
+    _attachState = _deriveAttachState(
+      adcRaw: double.tryParse(_status['raw'] ?? ''),
+      pressureV: double.tryParse(_status['v'] ?? ''),
+      attachAdcThreshold: _attachAdcThreshold,
+      detachPressureThreshold: _detachPressureThreshold,
+      fallbackAttachFlag: _status['attach'] == '1',
+      previousState: _attachState,
+    );
+
     final voltage = double.tryParse(_status['v'] ?? '0') ?? 0.0;
     final nowSec = DateTime.now().millisecondsSinceEpoch / 1000.0;
 
@@ -353,6 +395,55 @@ class _HostConsolePageState extends State<HostConsolePage> {
         _history.removeRange(0, _history.length - 300);
       }
     });
+  }
+
+  double? _pickNumericValue(
+    Map<String, String> kv,
+    Map<String, String> cfgKv,
+    List<String> keys, {
+    double? fallback,
+  }) {
+    for (final key in keys) {
+      final raw = kv[key];
+      final value = double.tryParse((raw ?? '').trim());
+      if (value != null) {
+        return value;
+      }
+    }
+
+    for (final key in keys) {
+      final raw = cfgKv[key];
+      final value = double.tryParse((raw ?? '').trim());
+      if (value != null) {
+        return value;
+      }
+    }
+
+    return fallback;
+  }
+
+  bool _deriveAttachState({
+    required double? adcRaw,
+    required double? pressureV,
+    required double? attachAdcThreshold,
+    required double? detachPressureThreshold,
+    required bool fallbackAttachFlag,
+    required bool previousState,
+  }) {
+    if (attachAdcThreshold != null && adcRaw != null && adcRaw < attachAdcThreshold) {
+      return true;
+    }
+    if (detachPressureThreshold != null && pressureV != null && pressureV > detachPressureThreshold) {
+      return false;
+    }
+
+    // Keep original behavior: if thresholds are not available, follow device attach flag.
+    if (attachAdcThreshold == null && detachPressureThreshold == null) {
+      return fallbackAttachFlag;
+    }
+
+    // Hysteresis hold region keeps previous state.
+    return previousState;
   }
 
   void _sendCmd(String cmd, {String payload = ''}) {
@@ -760,7 +851,7 @@ class _HostConsolePageState extends State<HostConsolePage> {
 
   Widget _buildStatusPanel() {
     final pumpOn = _status['pump'] == '1';
-    final attachOn = _status['attach'] == '1';
+    final attachOn = _attachState;
 
     final lines = <String>[
       'FW        : ${_status['fw']}',
@@ -770,6 +861,8 @@ class _HostConsolePageState extends State<HostConsolePage> {
       'ATTACH    : ${attachOn ? 'YES' : 'NO'}',
       'Voltage   : ${_status['v']} V',
       'ADC Raw   : ${_status['raw']}',
+      'ADC<TH    : ${_attachAdcThreshold?.toStringAsFixed(1) ?? 'N/A'}',
+      'V>TH      : ${_detachPressureThreshold?.toStringAsFixed(3) ?? 'N/A'}',
       'Uptime    : ${_status['uptime_ms']} ms',
     ];
 

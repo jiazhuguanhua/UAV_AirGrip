@@ -16,6 +16,16 @@ PUMP_CTRL_PIN = 14
 KEY_STOP_PIN = 15
 ADC_PIN = 26  # ADC0
 
+# WS2812 single-pixel status indicator (independent from existing LEDs)
+WS2812_PIN = 16
+WS2812_LED_COUNT = 1
+
+# RGB colors for three pump/attach states
+# 1) pump off, 2) pump on + unattached, 3) pump on + attached
+WS2812_COLOR_PUMP_OFF = (0, 0, 40)      # blue
+WS2812_COLOR_PUMP_ON_FREE = (40, 18, 0)  # amber
+WS2812_COLOR_PUMP_ON_ATTACHED = (0, 40, 0)  # green
+
 # Optional debug UART (for printing hardware config code at boot)
 DEBUG_UART_ID = 1
 DEBUG_UART_BAUD = 115200

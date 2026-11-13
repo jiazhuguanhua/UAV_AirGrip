@@ -89,6 +89,24 @@ except ImportError:
         def write(self, _text):
             return 0
 
+try:
+    import neopixel  # type: ignore[import-not-found]
+except ImportError:
+    class _NeoPixelCompat:
+        def __init__(self, _pin, n):
+            self._buf = [(0, 0, 0)] * n
+
+        def __setitem__(self, index, value):
+            self._buf[index] = value
+
+        def write(self):
+            return None
+
+    class _NeoPixelModuleCompat:
+        NeoPixel = _NeoPixelCompat
+
+    neopixel = _NeoPixelModuleCompat()  # type: ignore[no-redef]
+
 import config
 from lib.protocol import encode_frame, parse_frame, parse_kv_payload
 
@@ -135,6 +153,8 @@ class VacuumController:
         self.led_power = Pin(config.LED_POWER_PIN, Pin.OUT, value=1)
         self.led_pump = Pin(config.LED_PUMP_PIN, Pin.OUT, value=0)
         self.led_attach = Pin(config.LED_ATTACH_PIN, Pin.OUT, value=0)
+        self.ws_led = self._init_ws2812()
+        self._ws_last_color = None
 
         # Keys are low-active.
         self.key_start = DebouncedButton(
@@ -176,7 +196,36 @@ class VacuumController:
         self.poll.register(sys.stdin, uselect.POLLIN)
 
         self._apply_boot_mode()
+        self._update_ws_indicator()
         self._announce_startup()
+
+    def _init_ws2812(self):
+        try:
+            pin = Pin(config.WS2812_PIN, Pin.OUT)
+            return neopixel.NeoPixel(pin, config.WS2812_LED_COUNT)
+        except Exception:
+            return None
+
+    def _set_ws_color(self, color):
+        if self.ws_led is None:
+            return
+        if color == self._ws_last_color:
+            return
+        try:
+            self.ws_led[0] = color
+            self.ws_led.write()
+            self._ws_last_color = color
+        except Exception:
+            pass
+
+    def _update_ws_indicator(self):
+        if not self.pump_on:
+            color = config.WS2812_COLOR_PUMP_OFF
+        elif self.attach_state:
+            color = config.WS2812_COLOR_PUMP_ON_ATTACHED
+        else:
+            color = config.WS2812_COLOR_PUMP_ON_FREE
+        self._set_ws_color(color)
 
     def _init_debug_uart(self):
         try:
@@ -262,6 +311,7 @@ class VacuumController:
         self.pump_on = bool(on)
         self.pump.value(1 if self.pump_on else 0)
         self.led_pump.value(1 if self.pump_on else 0)
+        self._update_ws_indicator()
         self._save_nv_state()
 
     def sample_sensor(self):
@@ -278,6 +328,7 @@ class VacuumController:
             self.attach_state = False
 
         self.led_attach.value(1 if self.attach_state else 0)
+        self._update_ws_indicator()
 
         if self.attach_state != prev:
             state_text = "ATTACHED" if self.attach_state else "DETACHED"
