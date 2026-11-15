@@ -7,8 +7,10 @@
 - 常用命令按钮（PING / GET_STATUS / GET_CONFIG / HELP / PUMP_ON / PUMP_OFF）
 - 上电模式设置与保存状态
 - 自定义命令与负载发送
-- 设备状态灯（Pump / Attach / Link）
-- 实时电压曲线（含 2.0V 与 1.8V 阈值线）
+- 设备状态灯（LED1 吸取 / LED2 释放 / LED3 吸附 / Link 连接）
+- 显示吸取未吸附、吸取已吸附、释放三种状态，以及 GP4 和 GP25 状态
+- 实时电压曲线（阈值来自固件，默认 2.0V 与 1.8V）
+- 连接后自动查询状态并每 250 ms 续期连接灯，异常退出后约 1 秒灭
 - 彩色通信日志
 - Cupertino 风格界面
 - 中英文界面切换（中文 / EN）
@@ -50,7 +52,7 @@ build/windows/x64/runner/Release/
 2. 打开应用，选择端口与波特率（默认 115200）。
 3. 点击“连接”。
 4. 点击 GET_STATUS 或 PING 验证通信。
-5. 通过“启动真空泵/停止真空泵”执行控制。
+5. 通过“吸取/释放”执行控制（同时控制泵与阀）。
 6. 观察状态灯、状态文本、实时曲线与日志。
 
 ## 6. 协议一致性
@@ -61,3 +63,16 @@ build/windows/x64/runner/Release/
 - KV 解析：k=v;k2=v2
 
 协议来源：firmware/docs/protocol_v1.md
+
+## 7. 验证
+
+```powershell
+flutter analyze --no-pub
+# Windows 测试需先构建原生串口库，再指定 DLL 路径：
+$env:LIBSERIALPORT_PATH = (Resolve-Path 'build/windows/x64/runner/Release/serialport.dll').Path
+flutter test --no-pub
+```
+
+UI 测试覆盖桌面/紧凑布局和三状态显示，不连接真实设备。
+若 Windows release 构建遇到中文路径读取 `app.dill` 失败，可将本目录源码复制至纯英文路径，
+重新执行 `flutter create . --platforms=windows`、`flutter pub get` 后构建。

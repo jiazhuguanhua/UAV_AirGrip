@@ -3,7 +3,7 @@
 Features:
 - USB CDC line protocol for host control/status
 - Startup resistor encoding read from GPIO0-3 (internal pull-up enabled)
-- LED indicators for power/pump/attach state
+- LED indicators for suction/release/attach state
 - ADC-based attach detection with hysteresis
 - Debounced keys for local start/stop control
 - Pump control through GPIO14 (N-MOS low-side switch)
@@ -59,7 +59,7 @@ except ImportError:
     utime = _UTimeCompat()  # type: ignore[no-redef]
 
 try:
-    from machine import ADC, Pin, UART  # type: ignore[import-not-found]
+    from machine import ADC, Pin  # type: ignore[import-not-found]
 except ImportError:
     class Pin:  # type: ignore[no-redef]
         IN = 0
@@ -82,31 +82,6 @@ except ImportError:
         def read_u16(self):
             return 0
 
-    class UART:  # type: ignore[no-redef]
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def write(self, _text):
-            return 0
-
-try:
-    import neopixel  # type: ignore[import-not-found]
-except ImportError:
-    class _NeoPixelCompat:
-        def __init__(self, _pin, n):
-            self._buf = [(0, 0, 0)] * n
-
-        def __setitem__(self, index, value):
-            self._buf[index] = value
-
-        def write(self):
-            return None
-
-    class _NeoPixelModuleCompat:
-        NeoPixel = _NeoPixelCompat
-
-    neopixel = _NeoPixelModuleCompat()  # type: ignore[no-redef]
-
 import config
 from lib.protocol import encode_frame, parse_frame, parse_kv_payload
 
@@ -124,6 +99,9 @@ class DebouncedButton:
 
     def _is_pressed_level(self, level):
         return level == 0 if self.active_low else level == 1
+
+    def is_pressed(self):
+        return self._is_pressed_level(self._stable)
 
     def update(self):
         """Return True once when a valid press edge is detected."""
@@ -146,15 +124,17 @@ class DebouncedButton:
 
 class VacuumController:
     def __init__(self):
+        # Establish release outputs before initializing other peripherals.
+        self.pump = Pin(config.PUMP_CTRL_PIN, Pin.OUT, value=0)
+        self.valve = Pin(config.VALVE_CTRL_PIN, Pin.OUT, value=1)
         # Hardware config inputs: internal pull-up enabled, resistor to GND means logical 1.
         self.cfg_pins = [Pin(p, Pin.IN, Pin.PULL_UP) for p in config.CFG_PINS]
 
         # LED outputs (active-high).
-        self.led_power = Pin(config.LED_POWER_PIN, Pin.OUT, value=1)
-        self.led_pump = Pin(config.LED_PUMP_PIN, Pin.OUT, value=0)
+        self.led_suction = Pin(config.LED_SUCTION_PIN, Pin.OUT, value=0)
+        self.led_release = Pin(config.LED_RELEASE_PIN, Pin.OUT, value=1)
         self.led_attach = Pin(config.LED_ATTACH_PIN, Pin.OUT, value=0)
-        self.ws_led = self._init_ws2812()
-        self._ws_last_color = None
+        self.led_serial = Pin(config.LED_SERIAL_PIN, Pin.OUT, value=0)
 
         # Keys are low-active.
         self.key_start = DebouncedButton(
@@ -168,15 +148,13 @@ class VacuumController:
             debounce_ms=config.KEY_DEBOUNCE_MS,
         )
 
-        self.pump = Pin(config.PUMP_CTRL_PIN, Pin.OUT, value=0)
         self.adc = ADC(config.ADC_PIN)
-
-        self.uart_dbg = self._init_debug_uart()
 
         # Runtime state
         self.hw_cfg_code = self._read_hw_cfg_code()
         self.hw_boot_mode = config.HW_BOOT_MODE_MAP[self.hw_cfg_code & 0x03]
 
+        self._nv_saved = False
         self.nv_state = self._load_nv_state()
         self.boot_mode = self.nv_state.get("boot_mode", self.hw_boot_mode)
         if self.boot_mode not in config.BOOT_MODE_VALUES:
@@ -190,66 +168,16 @@ class VacuumController:
 
         self._last_sensor_sample = 0
         self._last_heartbeat = 0
+        self._rx_buffer = ""
+        self._rx_discard = False
+        self._last_link_ms = None
 
         # USB CDC input polling
         self.poll = uselect.poll()
         self.poll.register(sys.stdin, uselect.POLLIN)
 
         self._apply_boot_mode()
-        self._update_ws_indicator()
         self._announce_startup()
-
-    def _init_ws2812(self):
-        try:
-            pin = Pin(config.WS2812_PIN, Pin.OUT)
-            return neopixel.NeoPixel(pin, config.WS2812_LED_COUNT)
-        except Exception:
-            return None
-
-    def _set_ws_color(self, color):
-        if self.ws_led is None:
-            return
-        if color == self._ws_last_color:
-            return
-        try:
-            self.ws_led[0] = color
-            self.ws_led.write()
-            self._ws_last_color = color
-        except Exception:
-            pass
-
-    def _update_ws_indicator(self):
-        if not self.pump_on:
-            color = config.WS2812_COLOR_PUMP_OFF
-        elif self.attach_state:
-            color = config.WS2812_COLOR_PUMP_ON_ATTACHED
-        else:
-            color = config.WS2812_COLOR_PUMP_ON_FREE
-        self._set_ws_color(color)
-
-    def _init_debug_uart(self):
-        try:
-            tx = Pin(config.DEBUG_UART_TX_PIN)
-            rx = Pin(config.DEBUG_UART_RX_PIN)
-            return UART(
-                config.DEBUG_UART_ID,
-                baudrate=config.DEBUG_UART_BAUD,
-                bits=8,
-                parity=None,
-                stop=1,
-                tx=tx,
-                rx=rx,
-            )
-        except Exception:
-            return None
-
-    def _debug_line(self, text):
-        print(text)
-        if self.uart_dbg is not None:
-            try:
-                self.uart_dbg.write(text + "\r\n")
-            except Exception:
-                pass
 
     def _read_hw_cfg_code(self):
         code = 0
@@ -270,6 +198,7 @@ class VacuumController:
                 data["boot_mode"] = default_state["boot_mode"]
             if "last_pump_on" not in data:
                 data["last_pump_on"] = default_state["last_pump_on"]
+            self._nv_saved = True
             return data
         except Exception:
             return default_state
@@ -280,14 +209,15 @@ class VacuumController:
             "boot_mode": self.boot_mode,
             "last_pump_on": bool(self.pump_on),
         }
+        if self._nv_saved and payload == self.nv_state:
+            return True
         try:
             with open(tmp, "w") as f:
                 f.write(json.dumps(payload))
-            try:
-                os.remove(config.NV_STATE_FILE)
-            except OSError:
-                pass
-            os.rename(tmp, config.NV_STATE_FILE)
+            # MicroPython rename replaces the target; CPython/Windows uses replace.
+            getattr(os, "replace", os.rename)(tmp, config.NV_STATE_FILE)
+            self.nv_state = payload
+            self._nv_saved = True
             return True
         except Exception:
             return False
@@ -301,7 +231,6 @@ class VacuumController:
             self.set_pump(False)
 
     def _announce_startup(self):
-        self._debug_line("CFG_CODE=0x%X BOOT_MODE=%s" % (self.hw_cfg_code, self.boot_mode))
         self.send_event(
             "BOOT",
             "fw=%s;cfg=0x%X;boot_mode=%s" % (config.FW_VERSION, self.hw_cfg_code, self.boot_mode),
@@ -309,9 +238,14 @@ class VacuumController:
 
     def set_pump(self, on):
         self.pump_on = bool(on)
-        self.pump.value(1 if self.pump_on else 0)
-        self.led_pump.value(1 if self.pump_on else 0)
-        self._update_ws_indicator()
+        if self.pump_on:
+            self.valve.value(0)
+            self.pump.value(1)
+        else:
+            self.pump.value(0)
+            self.valve.value(1)
+        self.led_suction.value(1 if self.pump_on else 0)
+        self.led_release.value(0 if self.pump_on else 1)
         self._save_nv_state()
 
     def sample_sensor(self):
@@ -328,11 +262,21 @@ class VacuumController:
             self.attach_state = False
 
         self.led_attach.value(1 if self.attach_state else 0)
-        self._update_ws_indicator()
 
         if self.attach_state != prev:
             state_text = "ATTACHED" if self.attach_state else "DETACHED"
-            self.send_event("ATTACH", "state=%s;v=%.3f" % (state_text, voltage))
+            self.send_event("ATTACH", "state=%s;%s" % (state_text, self.status_payload()))
+
+    def system_state(self):
+        if not self.pump_on:
+            return "RELEASE"
+        return "SUCTION_ATTACHED" if self.attach_state else "SUCTION_FREE"
+
+    def update_serial_indicator(self):
+        connected = self._last_link_ms is not None and utime.ticks_diff(
+            utime.ticks_ms(), self._last_link_ms
+        ) < config.SERIAL_LINK_TIMEOUT_MS
+        self.led_serial.value(1 if connected else 0)
 
     def uptime_ms(self):
         return utime.ticks_diff(utime.ticks_ms(), self.start_ms)
@@ -340,6 +284,7 @@ class VacuumController:
     def status_payload(self):
         return (
             "fw=%s;cfg=0x%X;boot_mode=%s;pump=%d;attach=%d;v=%.3f;raw=%d;uptime_ms=%d"
+            ";valve=%d;system_state=%s;attach_on_v=%.3f;attach_off_v=%.3f;serial_link=%d"
             % (
                 config.FW_VERSION,
                 self.hw_cfg_code,
@@ -349,6 +294,11 @@ class VacuumController:
                 self.last_voltage,
                 self.last_raw,
                 self.uptime_ms(),
+                self.valve.value(),
+                self.system_state(),
+                config.ATTACH_ON_V,
+                config.ATTACH_OFF_V,
+                self.led_serial.value(),
             )
         )
 
@@ -369,15 +319,26 @@ class VacuumController:
 
     def _read_usb_lines(self):
         lines = []
-        # Read all available complete lines each cycle.
-        while self.poll.poll(0):
+        # Read only available characters; readline() can block on a partial frame.
+        for _ in range(config.USB_RX_MAX_CHARS):
+            if not self.poll.poll(0):
+                break
             try:
-                line = sys.stdin.readline()
+                char = sys.stdin.read(1)
             except Exception:
                 break
-            if not line:
+            if not char:
                 break
-            lines.append(line)
+            if char == "\n":
+                if self._rx_buffer and not self._rx_discard:
+                    lines.append(self._rx_buffer)
+                self._rx_buffer = ""
+                self._rx_discard = False
+            elif not self._rx_discard:
+                self._rx_buffer += char
+                if len(self._rx_buffer) > config.USB_FRAME_MAX_CHARS:
+                    self._rx_buffer = ""
+                    self._rx_discard = True
         return lines
 
     def handle_command(self, line):
@@ -393,6 +354,16 @@ class VacuumController:
         cmd = parsed["cmd"]
         payload = parsed["payload"]
         kv = parse_kv_payload(payload)
+
+        if cmd == "SET_LINK":
+            connected = kv.get("connected", "")
+            if connected not in ("0", "1"):
+                self.send_response(seq, "ERR", "reason=BAD_LINK")
+                return
+            self._last_link_ms = utime.ticks_ms() if connected == "1" else None
+            self.update_serial_indicator()
+            self.send_response(seq, "OK", "serial_link=%d" % self.led_serial.value())
+            return
 
         if cmd == "PING":
             self.send_response(seq, "OK", "pong=1;" + self.status_payload())
@@ -413,14 +384,14 @@ class VacuumController:
 
         if cmd == "PUMP_ON":
             self.set_pump(True)
-            self.send_response(seq, "OK", "pump=1")
-            self.send_event("PUMP", "state=ON")
+            self.send_response(seq, "OK", self.status_payload())
+            self.send_event("PUMP", "state=ON;" + self.status_payload())
             return
 
         if cmd == "PUMP_OFF":
             self.set_pump(False)
-            self.send_response(seq, "OK", "pump=0")
-            self.send_event("PUMP", "state=OFF")
+            self.send_response(seq, "OK", self.status_payload())
+            self.send_event("PUMP", "state=OFF;" + self.status_payload())
             return
 
         if cmd == "SET_BOOT_MODE":
@@ -430,7 +401,7 @@ class VacuumController:
                 return
             self.boot_mode = mode
             saved = self._save_nv_state()
-            self.send_response(seq, "OK", "boot_mode=%s;saved=%d" % (self.boot_mode, 1 if saved else 0))
+            self.send_response(seq, "OK" if saved else "ERR", "boot_mode=%s;saved=%d" % (self.boot_mode, 1 if saved else 0))
             return
 
         if cmd == "SAVE_STATE":
@@ -442,25 +413,28 @@ class VacuumController:
             self.send_response(
                 seq,
                 "OK",
-                "cmd=PING,GET_STATUS,GET_CONFIG,PUMP_ON,PUMP_OFF,SET_BOOT_MODE,SAVE_STATE,HELP",
+                "cmd=PING,GET_STATUS,GET_CONFIG,PUMP_ON,PUMP_OFF,SET_BOOT_MODE,SAVE_STATE,SET_LINK,HELP",
             )
             return
 
         self.send_response(seq, "ERR", "reason=UNKNOWN_CMD")
 
+    def poll_keys(self):
+        start = self.key_start.update()
+        stop = self.key_stop.update()
+        if stop:
+            self.set_pump(False)
+            self.send_event("KEY", "key=STOP;" + self.status_payload())
+            self.send_event("PUMP", "state=OFF;" + self.status_payload())
+        elif start and not self.key_stop.is_pressed():
+            self.set_pump(True)
+            self.send_event("KEY", "key=START;" + self.status_payload())
+            self.send_event("PUMP", "state=ON;" + self.status_payload())
+
     def run(self):
         while True:
             now = utime.ticks_ms()
-
-            if self.key_start.update():
-                self.set_pump(True)
-                self.send_event("KEY", "key=START")
-                self.send_event("PUMP", "state=ON")
-
-            if self.key_stop.update():
-                self.set_pump(False)
-                self.send_event("KEY", "key=STOP")
-                self.send_event("PUMP", "state=OFF")
+            self.update_serial_indicator()
 
             if utime.ticks_diff(now, self._last_sensor_sample) >= config.SENSOR_SAMPLE_MS:
                 self._last_sensor_sample = now
@@ -468,6 +442,8 @@ class VacuumController:
 
             for line in self._read_usb_lines():
                 self.handle_command(line)
+
+            self.poll_keys()
 
             if utime.ticks_diff(now, self._last_heartbeat) >= config.HEARTBEAT_MS:
                 self._last_heartbeat = now

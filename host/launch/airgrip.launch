@@ -1,0 +1,11 @@
+<launch>
+  <arg name="port" default="/dev/ttyACM0"/>
+  <arg name="baud" default="115200"/>
+  <node pkg="uav_airgrip_host" type="host_ros.py" name="airgrip_host" output="screen">
+    <param name="port" value="$(arg port)"/>
+    <param name="baud" value="$(arg baud)"/>
+    <param name="serial_timeout" value="0.05"/>
+    <param name="status_poll_interval" value="0.5"/>
+    <param name="ack_timeout" value="0.8"/>
+  </node>
+</launch>

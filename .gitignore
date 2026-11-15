@@ -19,3 +19,6 @@ nv_state.json.tmp
 
 # SolidWorks temporary lock files
 ~$*
+
+# Local verification build outputs
+verification/

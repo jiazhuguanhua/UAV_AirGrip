@@ -65,8 +65,10 @@ class _HostConsolePageState extends State<HostConsolePage> {
   ];
   final List<String> _bootOptions = <String>['OFF', 'ON', 'RESTORE'];
 
-  final TextEditingController _customCmdController = TextEditingController(text: 'GET_STATUS');
-  final TextEditingController _customPayloadController = TextEditingController();
+  final TextEditingController _customCmdController =
+      TextEditingController(text: 'GET_STATUS');
+  final TextEditingController _customPayloadController =
+      TextEditingController();
   final ScrollController _logScrollController = ScrollController();
 
   final List<LogEntry> _logs = <LogEntry>[];
@@ -81,16 +83,19 @@ class _HostConsolePageState extends State<HostConsolePage> {
     'raw': '0',
     'uptime_ms': '0',
     'fw': 'N/A',
+    'valve': 'N/A',
+    'system_state': 'UNKNOWN',
+    'serial_link': '0',
+    'attach_on_v': '2.000',
+    'attach_off_v': '1.800',
   };
 
-  bool _attachState = false;
-  double? _attachAdcThreshold;
-  double? _detachPressureThreshold;
-
   SerialPort? _port;
+  SerialPortReader? _reader;
   StreamSubscription<Uint8List>? _readerSub;
 
   Timer? _portRefreshTimer;
+  Timer? _linkTimer;
   Timer? _autoDetectTimer;
 
   String _rxBuffer = '';
@@ -99,7 +104,7 @@ class _HostConsolePageState extends State<HostConsolePage> {
   List<String> _ports = <String>[];
   String? _selectedPort;
   String _selectedBaud = '115200';
-  String _selectedBootMode = 'OFF';
+  String _selectedBootMode = 'RESTORE';
   String? _lastConnectedPort;
 
   AppLang _lang = AppLang.zh;
@@ -121,6 +126,10 @@ class _HostConsolePageState extends State<HostConsolePage> {
 
   @override
   void dispose() {
+    _linkTimer?.cancel();
+    if (_isConnected) {
+      _sendCmd('SET_LINK', payload: 'connected=0');
+    }
     _portRefreshTimer?.cancel();
     _stopAutoDetect();
     _readerSub?.cancel();
@@ -154,20 +163,33 @@ class _HostConsolePageState extends State<HostConsolePage> {
       return;
     }
 
+    SerialPort? candidate;
     try {
-      final serial = SerialPort(_selectedPort!);
+      final serial = candidate = SerialPort(_selectedPort!);
       final config = SerialPortConfig()
         ..baudRate = int.tryParse(_selectedBaud) ?? 115200
         ..bits = 8
         ..stopBits = 1
         ..parity = SerialPortParity.none;
 
-      serial.config = config;
-      if (!serial.openReadWrite()) {
-        throw Exception(SerialPort.lastError);
+      try {
+        if (!serial.openReadWrite()) {
+          throw Exception(SerialPort.lastError);
+        }
+        config.dtr = SerialPortDtr.on;
+        serial.config = config;
+      } finally {
+        config.dispose();
       }
-
+      _rxBuffer = '';
+      _status.updateAll((key, value) => key == 'attach_on_v'
+          ? '2.000'
+          : key == 'attach_off_v'
+              ? '1.800'
+              : 'N/A');
+      _history.clear();
       final reader = SerialPortReader(serial);
+      _reader = reader;
       _readerSub = reader.stream.listen(
         _onSerialData,
         onError: (Object err) {
@@ -180,15 +202,29 @@ class _HostConsolePageState extends State<HostConsolePage> {
         _port = serial;
         _lastConnectedPort = _selectedPort;
       });
+      _sendCmd('SET_LINK', payload: 'connected=1');
+      _sendCmd('GET_STATUS');
+      _linkTimer?.cancel();
+      _linkTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+        if (_isConnected) _sendCmd('SET_LINK', payload: 'connected=1');
+      });
 
       _appendLog(LogKind.sys, '${_t('串口已连接', 'Connected')}: ${_selectedPort!}');
 
       if (_isAutoDetecting) {
         _stopAutoDetect(
-          message: _t('自动识别成功，已连接新设备', 'Auto-detect success, connected to new device'),
+          message: _t(
+              '自动识别成功，已连接新设备', 'Auto-detect success, connected to new device'),
         );
       }
     } catch (err) {
+      _readerSub?.cancel();
+      _readerSub = null;
+      _reader?.close();
+      _reader = null;
+      candidate?.close();
+      candidate?.dispose();
+      _port = null;
       if (fromAutoDetect) {
         _appendLog(LogKind.err, '${_t('自动连接失败', 'Auto-connect failed')}: $err');
       } else {
@@ -197,7 +233,9 @@ class _HostConsolePageState extends State<HostConsolePage> {
     }
   }
 
-  void _disconnectSerial() {
+  void _disconnectSerial({bool notify = true}) {
+    _linkTimer?.cancel();
+    if (notify && _isConnected) _sendCmd('SET_LINK', payload: 'connected=0');
     _readerSub?.cancel();
     _readerSub = null;
     _closePort();
@@ -206,8 +244,11 @@ class _HostConsolePageState extends State<HostConsolePage> {
   }
 
   void _closePort() {
+    _reader?.close();
+    _reader = null;
     try {
       _port?.close();
+      _port?.dispose();
     } catch (_) {
       // Keep close operation safe and repeatable.
     }
@@ -216,7 +257,8 @@ class _HostConsolePageState extends State<HostConsolePage> {
 
   void _startAutoDetect() {
     if (_isConnected) {
-      _showError(_t('请先断开当前连接，再进行自动识别', 'Disconnect current device before auto detect'));
+      _showError(_t(
+          '请先断开当前连接，再进行自动识别', 'Disconnect current device before auto detect'));
       return;
     }
     _refreshPorts();
@@ -228,10 +270,14 @@ class _HostConsolePageState extends State<HostConsolePage> {
       _isAutoDetecting = true;
     });
 
-    _appendLog(LogKind.sys, _t('自动识别已启动，15 秒内插入新设备', 'Auto detect started, plug a new device within 15s'));
+    _appendLog(
+        LogKind.sys,
+        _t('自动识别已启动，15 秒内插入新设备',
+            'Auto detect started, plug a new device within 15s'));
 
     _autoDetectTimer?.cancel();
-    _autoDetectTimer = Timer.periodic(const Duration(milliseconds: 400), (_) async {
+    _autoDetectTimer =
+        Timer.periodic(const Duration(milliseconds: 400), (_) async {
       if (!_isAutoDetecting) {
         return;
       }
@@ -240,7 +286,8 @@ class _HostConsolePageState extends State<HostConsolePage> {
       final deadline = _autoDetectDeadline;
       if (deadline == null || now.isAfter(deadline)) {
         _stopAutoDetect(
-          message: _t('15 秒内未检测到新设备，已恢复正常模式', 'No new device in 15s, back to normal mode'),
+          message: _t('15 秒内未检测到新设备，已恢复正常模式',
+              'No new device in 15s, back to normal mode'),
         );
         return;
       }
@@ -253,7 +300,9 @@ class _HostConsolePageState extends State<HostConsolePage> {
         }
       });
 
-      final newPorts = currentPorts.where((p) => !_autoDetectBaseline.contains(p)).toList(growable: false);
+      final newPorts = currentPorts
+          .where((p) => !_autoDetectBaseline.contains(p))
+          .toList(growable: false);
       if (newPorts.isEmpty) {
         return;
       }
@@ -267,7 +316,8 @@ class _HostConsolePageState extends State<HostConsolePage> {
         _selectedPort = target;
       });
 
-      _appendLog(LogKind.sys, '${_t('检测到新设备，准备自动连接', 'New device detected, trying auto-connect')}: $target');
+      _appendLog(LogKind.sys,
+          '${_t('检测到新设备，准备自动连接', 'New device detected, trying auto-connect')}: $target');
       await _connectSerial(fromAutoDetect: true);
     });
   }
@@ -293,9 +343,11 @@ class _HostConsolePageState extends State<HostConsolePage> {
     if (!_isAutoDetecting || _autoDetectDeadline == null) {
       return _t('正常模式', 'Normal mode');
     }
-    final leftMs = _autoDetectDeadline!.difference(DateTime.now()).inMilliseconds;
+    final leftMs =
+        _autoDetectDeadline!.difference(DateTime.now()).inMilliseconds;
     final left = leftMs <= 0 ? 0.0 : leftMs / 1000.0;
-    return _t('自动识别中: ${left.toStringAsFixed(1)}s', 'Auto detect: ${left.toStringAsFixed(1)}s');
+    return _t('自动识别中: ${left.toStringAsFixed(1)}s',
+        'Auto detect: ${left.toStringAsFixed(1)}s');
   }
 
   void _onSerialData(Uint8List bytes) {
@@ -318,7 +370,8 @@ class _HostConsolePageState extends State<HostConsolePage> {
 
     final parsed = ProtocolCodec.parseFrame(line);
     if (!parsed.ok || parsed.frame == null) {
-      _appendLog(LogKind.err, '${_t('帧校验失败', 'Frame verify failed')}: ${parsed.error}');
+      _appendLog(LogKind.err,
+          '${_t('帧校验失败', 'Frame verify failed')}: ${parsed.error}');
       return;
     }
 
@@ -337,113 +390,41 @@ class _HostConsolePageState extends State<HostConsolePage> {
       return;
     }
 
-    _appendLog(LogKind.sys, '${_t('未知上行 CMD', 'Unknown uplink CMD')}: ${frame.cmd}');
+    _appendLog(
+        LogKind.sys, '${_t('未知上行 CMD', 'Unknown uplink CMD')}: ${frame.cmd}');
   }
 
   void _applyPayloadToStatus(Map<String, String> kv) {
-    const keys = <String>['pump', 'attach', 'boot_mode', 'cfg', 'v', 'raw', 'uptime_ms', 'fw'];
+    const keys = <String>[
+      'pump',
+      'attach',
+      'boot_mode',
+      'cfg',
+      'v',
+      'raw',
+      'uptime_ms',
+      'fw',
+      'valve',
+      'system_state',
+      'serial_link',
+      'attach_on_v',
+      'attach_off_v'
+    ];
     for (final key in keys) {
       if (kv.containsKey(key)) {
         _status[key] = kv[key]!;
       }
     }
 
-    final cfgKv = ProtocolCodec.parseKv(_status['cfg'] ?? '');
-    _attachAdcThreshold = _pickNumericValue(
-      kv,
-      cfgKv,
-      const <String>[
-        'attach_adc',
-        'adc_attach',
-        'attach_raw_th',
-        'raw_threshold',
-        'raw_th',
-        'adc_threshold',
-        'adc_th',
-      ],
-      fallback: _attachAdcThreshold,
-    );
-    _detachPressureThreshold = _pickNumericValue(
-      kv,
-      cfgKv,
-      const <String>[
-        'detach_v',
-        'detach_pressure',
-        'pressure_threshold',
-        'pressure_th',
-        'v_threshold',
-        'v_th',
-      ],
-      fallback: _detachPressureThreshold,
-    );
-
-    _attachState = _deriveAttachState(
-      adcRaw: double.tryParse(_status['raw'] ?? ''),
-      pressureV: double.tryParse(_status['v'] ?? ''),
-      attachAdcThreshold: _attachAdcThreshold,
-      detachPressureThreshold: _detachPressureThreshold,
-      fallbackAttachFlag: _status['attach'] == '1',
-      previousState: _attachState,
-    );
-
     final voltage = double.tryParse(_status['v'] ?? '0') ?? 0.0;
     final nowSec = DateTime.now().millisecondsSinceEpoch / 1000.0;
 
     setState(() {
-      _history.add(HistoryPoint(nowSec, voltage));
+      if (kv.containsKey('v')) _history.add(HistoryPoint(nowSec, voltage));
       if (_history.length > 300) {
         _history.removeRange(0, _history.length - 300);
       }
     });
-  }
-
-  double? _pickNumericValue(
-    Map<String, String> kv,
-    Map<String, String> cfgKv,
-    List<String> keys, {
-    double? fallback,
-  }) {
-    for (final key in keys) {
-      final raw = kv[key];
-      final value = double.tryParse((raw ?? '').trim());
-      if (value != null) {
-        return value;
-      }
-    }
-
-    for (final key in keys) {
-      final raw = cfgKv[key];
-      final value = double.tryParse((raw ?? '').trim());
-      if (value != null) {
-        return value;
-      }
-    }
-
-    return fallback;
-  }
-
-  bool _deriveAttachState({
-    required double? adcRaw,
-    required double? pressureV,
-    required double? attachAdcThreshold,
-    required double? detachPressureThreshold,
-    required bool fallbackAttachFlag,
-    required bool previousState,
-  }) {
-    if (attachAdcThreshold != null && adcRaw != null && adcRaw < attachAdcThreshold) {
-      return true;
-    }
-    if (detachPressureThreshold != null && pressureV != null && pressureV > detachPressureThreshold) {
-      return false;
-    }
-
-    // Keep original behavior: if thresholds are not available, follow device attach flag.
-    if (attachAdcThreshold == null && detachPressureThreshold == null) {
-      return fallbackAttachFlag;
-    }
-
-    // Hysteresis hold region keeps previous state.
-    return previousState;
   }
 
   void _sendCmd(String cmd, {String payload = ''}) {
@@ -453,15 +434,17 @@ class _HostConsolePageState extends State<HostConsolePage> {
     }
 
     final seq = (_seq++).toString();
-    final frame = ProtocolCodec.encodeFrame(seq: seq, cmd: cmd.toUpperCase(), payload: payload);
+    final frame = ProtocolCodec.encodeFrame(
+        seq: seq, cmd: cmd.toUpperCase(), payload: payload);
     try {
       final written = _port!.write(Uint8List.fromList(utf8.encode(frame)));
-      if (written <= 0) {
+      if (written != utf8.encode(frame).length) {
         throw Exception('${_t('写入失败，字节数', 'Write failed, bytes')}: $written');
       }
       _appendLog(LogKind.tx, frame.trim());
     } catch (err) {
       _appendLog(LogKind.err, '${_t('发送失败', 'Send failed')}: $err');
+      _disconnectSerial(notify: false);
     }
   }
 
@@ -568,8 +551,12 @@ class _HostConsolePageState extends State<HostConsolePage> {
         trailing: CupertinoSlidingSegmentedControl<AppLang>(
           groupValue: _lang,
           children: const <AppLang, Widget>{
-            AppLang.zh: Padding(padding: EdgeInsets.symmetric(horizontal: 8), child: Text('中文')),
-            AppLang.en: Padding(padding: EdgeInsets.symmetric(horizontal: 8), child: Text('EN')),
+            AppLang.zh: Padding(
+                padding: EdgeInsets.symmetric(horizontal: 8),
+                child: Text('中文')),
+            AppLang.en: Padding(
+                padding: EdgeInsets.symmetric(horizontal: 8),
+                child: Text('EN')),
           },
           onValueChanged: (value) {
             if (value == null) {
@@ -638,7 +625,8 @@ class _HostConsolePageState extends State<HostConsolePage> {
               color: const Color(0xFF0B5A7A),
               borderRadius: BorderRadius.circular(10),
             ),
-            child: const Icon(CupertinoIcons.waveform_path_ecg, color: Color(0xFFFFFFFF), size: 22),
+            child: const Icon(CupertinoIcons.waveform_path_ecg,
+                color: Color(0xFFFFFFFF), size: 22),
           ),
           const SizedBox(width: 10),
           Expanded(
@@ -646,18 +634,26 @@ class _HostConsolePageState extends State<HostConsolePage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Text(
-                  _t('USB CDC + CRC16 + 实时可视化', 'USB CDC + CRC16 + Real-time Visualization'),
-                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: Color(0xFF123047)),
+                  _t('USB CDC + CRC16 + 实时可视化',
+                      'USB CDC + CRC16 + Real-time Visualization'),
+                  style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF123047)),
                 ),
                 const SizedBox(height: 2),
                 Text(
                   '${_t('状态', 'State')}: ${_autoDetectHint()}',
-                  style: const TextStyle(fontSize: 13, color: Color(0xFF3E6279)),
+                  style:
+                      const TextStyle(fontSize: 13, color: Color(0xFF3E6279)),
                 ),
               ],
             ),
           ),
-          _StatusLamp(label: 'Link', on: _isConnected, onColor: const Color(0xFF2A9D8F)),
+          _StatusLamp(
+              label: 'Link',
+              on: _isConnected,
+              onColor: const Color(0xFF2A9D8F)),
         ],
       ),
     );
@@ -665,10 +661,14 @@ class _HostConsolePageState extends State<HostConsolePage> {
 
   Widget _buildLeftPanel() {
     return ListView(
+      shrinkWrap: true,
+      primary: false,
       children: <Widget>[
-        _PanelCard(title: _t('串口连接', 'Serial Connection'), child: _buildSerialPanel()),
+        _PanelCard(
+            title: _t('串口连接', 'Serial Connection'), child: _buildSerialPanel()),
         const SizedBox(height: 10),
-        _PanelCard(title: _t('命令控制', 'Command Control'), child: _buildCommandPanel()),
+        _PanelCard(
+            title: _t('命令控制', 'Command Control'), child: _buildCommandPanel()),
         const SizedBox(height: 10),
         SizedBox(
           height: 360,
@@ -755,9 +755,12 @@ class _HostConsolePageState extends State<HostConsolePage> {
             CupertinoButton(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
               onPressed: _isAutoDetecting
-                  ? () => _stopAutoDetect(message: _t('自动识别已停止', 'Auto detect stopped'))
+                  ? () => _stopAutoDetect(
+                      message: _t('自动识别已停止', 'Auto detect stopped'))
                   : _startAutoDetect,
-              child: Text(_isAutoDetecting ? _t('停止识别', 'Stop Detect') : _t('自动识别 15s', 'Auto Detect 15s')),
+              child: Text(_isAutoDetecting
+                  ? _t('停止识别', 'Stop Detect')
+                  : _t('自动识别 15s', 'Auto Detect 15s')),
             ),
           ],
         ),
@@ -767,8 +770,11 @@ class _HostConsolePageState extends State<HostConsolePage> {
           child: Text(
             _isConnected
                 ? '${_t('已连接', 'Connected')}: ${_selectedPort ?? ''}'
-                : (_isAutoDetecting ? _autoDetectHint() : _t('未连接', 'Disconnected')),
-            style: const TextStyle(fontWeight: FontWeight.w600, color: Color(0xFF355A70)),
+                : (_isAutoDetecting
+                    ? _autoDetectHint()
+                    : _t('未连接', 'Disconnected')),
+            style: const TextStyle(
+                fontWeight: FontWeight.w600, color: Color(0xFF355A70)),
           ),
         ),
       ],
@@ -787,8 +793,8 @@ class _HostConsolePageState extends State<HostConsolePage> {
             _cmdBtn('GET_STATUS'),
             _cmdBtn('GET_CONFIG'),
             _cmdBtn('HELP'),
-            _cmdBtn('PUMP_ON', text: _t('启动真空泵', 'Pump ON')),
-            _cmdBtn('PUMP_OFF', text: _t('停止真空泵', 'Pump OFF')),
+            _cmdBtn('PUMP_ON', text: _t('吸取', 'Suction')),
+            _cmdBtn('PUMP_OFF', text: _t('释放', 'Release')),
           ],
         ),
         const SizedBox(height: 10),
@@ -849,56 +855,11 @@ class _HostConsolePageState extends State<HostConsolePage> {
     );
   }
 
-  Widget _buildStatusPanel() {
-    final pumpOn = _status['pump'] == '1';
-    final attachOn = _attachState;
-
-    final lines = <String>[
-      'FW        : ${_status['fw']}',
-      'CFG       : ${_status['cfg']}',
-      'BOOT_MODE : ${_status['boot_mode']}',
-      'PUMP      : ${pumpOn ? 'ON' : 'OFF'}',
-      'ATTACH    : ${attachOn ? 'YES' : 'NO'}',
-      'Voltage   : ${_status['v']} V',
-      'ADC Raw   : ${_status['raw']}',
-      'ADC<TH    : ${_attachAdcThreshold?.toStringAsFixed(1) ?? 'N/A'}',
-      'V>TH      : ${_detachPressureThreshold?.toStringAsFixed(3) ?? 'N/A'}',
-      'Uptime    : ${_status['uptime_ms']} ms',
-    ];
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Row(
-          children: <Widget>[
-            _StatusLamp(label: 'Pump', on: pumpOn, onColor: const Color(0xFFF4A261)),
-            const SizedBox(width: 12),
-            _StatusLamp(label: 'Attach', on: attachOn, onColor: const Color(0xFF2A9D8F)),
-            const SizedBox(width: 12),
-            _StatusLamp(label: 'Link', on: _isConnected, onColor: const Color(0xFF0B84F3)),
-          ],
-        ),
-        const SizedBox(height: 10),
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            color: const Color(0xFFEDF4FA),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: const Color(0xFFD1E0EA)),
-          ),
-          child: Text(
-            lines.join('\n'),
-            style: const TextStyle(
-              fontFamily: 'Consolas',
-              fontSize: 13,
-              height: 1.5,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
+  Widget _buildStatusPanel() => AirGripStatusPanel(
+        status: _status,
+        connected: _isConnected,
+        english: _lang == AppLang.en,
+      );
 
   Widget _buildChart() {
     if (_history.isEmpty) {
@@ -954,7 +915,8 @@ class _HostConsolePageState extends State<HostConsolePage> {
                 getTitlesWidget: (value, _) {
                   return Text(
                     value.toStringAsFixed(1),
-                    style: const TextStyle(fontSize: 11, color: Color(0xFF4B5B6A)),
+                    style:
+                        const TextStyle(fontSize: 11, color: Color(0xFF4B5B6A)),
                   );
                 },
               ),
@@ -970,18 +932,29 @@ class _HostConsolePageState extends State<HostConsolePage> {
                   }
                   return Text(
                     value.toStringAsFixed(0),
-                    style: const TextStyle(fontSize: 11, color: Color(0xFF4B5B6A)),
+                    style:
+                        const TextStyle(fontSize: 11, color: Color(0xFF4B5B6A)),
                   );
                 },
               ),
             ),
-            topTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
-            rightTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+            topTitles:
+                const AxisTitles(sideTitles: SideTitles(showTitles: false)),
+            rightTitles:
+                const AxisTitles(sideTitles: SideTitles(showTitles: false)),
           ),
           extraLinesData: ExtraLinesData(
             horizontalLines: <HorizontalLine>[
-              HorizontalLine(y: 2.0, color: const Color(0xFF1F9D55), dashArray: <int>[5, 4], strokeWidth: 1.5),
-              HorizontalLine(y: 1.8, color: const Color(0xFFD94841), dashArray: <int>[5, 4], strokeWidth: 1.5),
+              HorizontalLine(
+                  y: double.tryParse(_status['attach_on_v'] ?? '') ?? 2.0,
+                  color: const Color(0xFF1F9D55),
+                  dashArray: <int>[5, 4],
+                  strokeWidth: 1.5),
+              HorizontalLine(
+                  y: double.tryParse(_status['attach_off_v'] ?? '') ?? 1.8,
+                  color: const Color(0xFFD94841),
+                  dashArray: <int>[5, 4],
+                  strokeWidth: 1.5),
             ],
           ),
           lineBarsData: <LineChartBarData>[
@@ -1030,7 +1003,8 @@ class _HostConsolePageState extends State<HostConsolePage> {
 }
 
 class _PanelCard extends StatelessWidget {
-  const _PanelCard({required this.title, required this.child, this.expandChild = false});
+  const _PanelCard(
+      {required this.title, required this.child, this.expandChild = false});
 
   final String title;
   final Widget child;
@@ -1055,7 +1029,11 @@ class _PanelCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: Color(0xFF123047))),
+          Text(title,
+              style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF123047))),
           const SizedBox(height: 10),
           if (expandChild) Expanded(child: child) else child,
         ],
@@ -1065,7 +1043,8 @@ class _PanelCard extends StatelessWidget {
 }
 
 class _PickerTile extends StatelessWidget {
-  const _PickerTile({required this.label, required this.value, required this.onTap});
+  const _PickerTile(
+      {required this.label, required this.value, required this.onTap});
 
   final String label;
   final String value;
@@ -1088,13 +1067,18 @@ class _PickerTile extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  Text(label, style: const TextStyle(fontSize: 12, color: Color(0xFF547086))),
+                  Text(label,
+                      style: const TextStyle(
+                          fontSize: 12, color: Color(0xFF547086))),
                   const SizedBox(height: 2),
-                  Text(value, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+                  Text(value,
+                      style: const TextStyle(
+                          fontSize: 15, fontWeight: FontWeight.w600)),
                 ],
               ),
             ),
-            const Icon(CupertinoIcons.chevron_down, size: 16, color: Color(0xFF547086)),
+            const Icon(CupertinoIcons.chevron_down,
+                size: 16, color: Color(0xFF547086)),
           ],
         ),
       ),
@@ -1103,7 +1087,8 @@ class _PickerTile extends StatelessWidget {
 }
 
 class _StatusLamp extends StatelessWidget {
-  const _StatusLamp({required this.label, required this.on, required this.onColor});
+  const _StatusLamp(
+      {required this.label, required this.on, required this.onColor});
 
   final String label;
   final bool on;
@@ -1122,13 +1107,17 @@ class _StatusLamp extends StatelessWidget {
             shape: BoxShape.circle,
             boxShadow: on
                 ? <BoxShadow>[
-                    BoxShadow(color: onColor.withValues(alpha: 0.45), blurRadius: 10, spreadRadius: 2),
+                    BoxShadow(
+                        color: onColor.withValues(alpha: 0.45),
+                        blurRadius: 10,
+                        spreadRadius: 2),
                   ]
                 : null,
           ),
         ),
         const SizedBox(height: 4),
-        Text(label, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+        Text(label,
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
       ],
     );
   }
@@ -1171,7 +1160,8 @@ enum LogKind {
 }
 
 class ProtocolCodec {
-  static String encodeFrame({required String seq, required String cmd, String payload = ''}) {
+  static String encodeFrame(
+      {required String seq, required String cmd, String payload = ''}) {
     final body = '$seq|$cmd|$payload';
     final crc = crcText(body);
     return '@$body|$crc\n';
@@ -1265,5 +1255,102 @@ class ParseResult {
 
   factory ParseResult.ok(Frame frame) => ParseResult._(ok: true, frame: frame);
 
-  factory ParseResult.error(String error) => ParseResult._(ok: false, error: error);
+  factory ParseResult.error(String error) =>
+      ParseResult._(ok: false, error: error);
+}
+
+class AirGripStatusPanel extends StatelessWidget {
+  const AirGripStatusPanel(
+      {super.key,
+      required this.status,
+      required this.connected,
+      this.english = false});
+
+  final Map<String, String> status;
+  final bool connected;
+  final bool english;
+
+  String t(String zh, String en) => english ? en : zh;
+
+  @override
+  Widget build(BuildContext context) {
+    final pumpOn = status['pump'] == '1';
+    final attachOn = status['attach'] == '1';
+    final stateText = !connected
+        ? t('未连接', 'Disconnected')
+        : status['pump'] != '0' && status['pump'] != '1'
+            ? t('等待状态', 'Waiting for status')
+            : pumpOn
+                ? (attachOn
+                    ? t('吸取-吸到物品', 'Suction - attached')
+                    : t('吸取-未吸到物品', 'Suction - free'))
+                : t('释放', 'Release');
+
+    final lines = <String>[
+      'STATE     : $stateText',
+      'GP4       : ${status['valve']} (1=energized)',
+      'GP25      : ${status['serial_link']}',
+      'FW        : ${status['fw']}',
+      'CFG       : ${status['cfg']}',
+      'BOOT_MODE : ${status['boot_mode']}',
+      'PUMP      : ${pumpOn ? 'ON' : 'OFF'}',
+      'ATTACH    : ${attachOn ? 'YES' : 'NO'}',
+      'Voltage   : ${status['v']} V',
+      'ADC Raw   : ${status['raw']}',
+      'Attach >= : ${status['attach_on_v']} V',
+      'Detach <= : ${status['attach_off_v']} V',
+      'Uptime    : ${status['uptime_ms']} ms',
+    ];
+
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              _StatusLamp(
+                  label: 'LED1',
+                  on: connected && pumpOn,
+                  onColor: const Color(0xFFF4A261)),
+              const SizedBox(width: 12),
+              _StatusLamp(
+                  label: 'LED2',
+                  on: connected && status['pump'] == '0',
+                  onColor: const Color(0xFF0B84F3)),
+              const SizedBox(width: 12),
+              _StatusLamp(
+                  label: 'LED3',
+                  on: connected && attachOn,
+                  onColor: const Color(0xFF2A9D8F)),
+              const SizedBox(width: 12),
+              _StatusLamp(
+                  label: 'Link',
+                  on: connected,
+                  onColor: const Color(0xFF0B84F3)),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFFEDF4FA),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0xFFD1E0EA)),
+            ),
+            child: Text(
+              lines.join('\n'),
+              style: const TextStyle(
+                fontFamily: 'Consolas',
+                fontSize: 13,
+                height: 1.5,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 }

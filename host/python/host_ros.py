@@ -1,28 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-'''
-实现结果对应你的 3 点需求：
-
-控制泵开关
-提供服务：~set_pump（std_srvs/SetBool），true 对应 PUMP_ON，false 对应 PUMP_OFF。
-提供订阅：~pump_cmd（std_msgs/Bool），可直接发布布尔值控制泵。
-暴露 status（attach、Link、adc 电压）
-发布综合状态：~status（std_msgs/String，JSON 格式，包含 attach、link、voltage 等字段）。
-同时发布独立字段：
-~attach（std_msgs/Bool）
-~link（std_msgs/Bool）
-~voltage（std_msgs/Float32）
-启动后自动持续连接 ACM0，并连接后先发 ping 使能
-默认端口为 /dev/ttyACM0，断开后持续重试重连。
-连接成功后立即发送 PING。
-另外周期发送 GET_STATUS，持续刷新状态数据。
-补充说明：
-
-串口协议、CRC16、帧编解码逻辑与 GUI 版本保持一致。
-已做静态错误检查，新文件无语法/导入错误。
-运行依赖：rospy、pyserial、std_msgs、std_srvs（Noetic 环境默认有 rospy/std 消息，pyserial 需确保已安装）。
-'''
+"""ROS1 Noetic USB CDC bridge; legacy pump commands control suction/release."""
 import json
 import threading
 import time
@@ -97,14 +76,19 @@ class AirGripHostNode(object):
         self.serial_timeout = float(rospy.get_param("~serial_timeout", 0.2))
         self.reconnect_interval = float(rospy.get_param("~reconnect_interval", 1.0))
         self.status_poll_interval = float(rospy.get_param("~status_poll_interval", 0.5))
+        self.ack_timeout = float(rospy.get_param("~ack_timeout", 0.8))
 
         self.seq = 1
         self.ser = None
         self.ser_lock = threading.Lock()
+        self.pending = {}
         self.stop_event = threading.Event()
 
         self.status = {
             "pump": False,
+            "valve": False,
+            "serial_link": False,
+            "system_state": "UNKNOWN",
             "attach": False,
             "link": False,
             "voltage": 0.0,
@@ -121,6 +105,10 @@ class AirGripHostNode(object):
         self.attach_pub = rospy.Publisher("~attach", Bool, queue_size=10, latch=True)
         self.link_pub = rospy.Publisher("~link", Bool, queue_size=10, latch=True)
         self.voltage_pub = rospy.Publisher("~voltage", Float32, queue_size=10)
+        self.pump_pub = rospy.Publisher("~pump", Bool, queue_size=10, latch=True)
+        # valve means coil energized / GP4 high, not pneumatic open/closed.
+        self.valve_pub = rospy.Publisher("~valve", Bool, queue_size=10, latch=True)
+        self.state_pub = rospy.Publisher("~system_state", String, queue_size=10, latch=True)
 
         self.set_pump_srv = rospy.Service("~set_pump", SetBool, self.handle_set_pump)
         self.pump_cmd_sub = rospy.Subscriber("~pump_cmd", Bool, self.on_pump_cmd, queue_size=10)
@@ -130,11 +118,13 @@ class AirGripHostNode(object):
 
         self.last_connect_try = 0.0
         self.last_status_poll = 0.0
+        self.last_link_refresh = 0.0
         self.publish_status()
 
         rospy.on_shutdown(self.on_shutdown)
 
     def on_shutdown(self):
+        self.send_cmd("SET_LINK", "connected=0")
         self.stop_event.set()
         self.disconnect_serial()
 
@@ -148,6 +138,7 @@ class AirGripHostNode(object):
                     port=self.port,
                     baudrate=self.baud,
                     timeout=self.serial_timeout,
+                    write_timeout=0.5,
                 )
                 self.status["link"] = True
                 self.status["last_update"] = time.time()
@@ -160,13 +151,19 @@ class AirGripHostNode(object):
                 return False
 
         self.publish_status()
+        self.send_cmd("SET_LINK", "connected=1")
         self.send_cmd("PING")
         return True
 
-    def disconnect_serial(self):
+    def disconnect_serial(self, expected=None):
         with self.ser_lock:
+            if expected is not None and self.ser is not expected:
+                return
             ser = self.ser
             self.ser = None
+            for event, result in self.pending.values():
+                result["code"] = "DISCONNECTED"
+                event.set()
 
         if ser is not None:
             try:
@@ -175,9 +172,12 @@ class AirGripHostNode(object):
                 pass
 
         self.status["link"] = False
+        self.status["serial_link"] = False
         self.publish_status()
 
-    def send_cmd(self, cmd, payload=""):
+    def send_cmd(self, cmd, payload="", wait_ack=False):
+        event = threading.Event()
+        result = {}
         with self.ser_lock:
             ser = self.ser
             if ser is None:
@@ -186,22 +186,35 @@ class AirGripHostNode(object):
             seq = str(self.seq)
             self.seq += 1
             frame = encode_frame(seq, cmd.upper(), payload)
+            if wait_ack:
+                self.pending[seq] = (event, result)
             try:
-                ser.write(frame.encode("utf-8"))
+                data = frame.encode("utf-8")
+                if ser.write(data) != len(data):
+                    raise IOError("incomplete serial write")
                 rospy.logdebug("TX: %s", frame.strip())
-                return True
             except Exception as ex:
+                self.pending.pop(seq, None)
                 rospy.logwarn("Serial write failed: %s", ex)
-
-        self.disconnect_serial()
-        return False
+                failed = True
+            else:
+                failed = False
+        if failed:
+            self.disconnect_serial(expected=ser)
+            return False
+        if not wait_ack:
+            return True
+        event.wait(self.ack_timeout)
+        with self.ser_lock:
+            self.pending.pop(seq, None)
+        return result.get("code") == "OK"
 
     def handle_set_pump(self, req):
         cmd = "PUMP_ON" if req.data else "PUMP_OFF"
-        ok = self.send_cmd(cmd)
+        ok = self.send_cmd(cmd, wait_ack=True)
         if ok:
-            return SetBoolResponse(success=True, message="sent %s" % cmd)
-        return SetBoolResponse(success=False, message="serial not connected")
+            return SetBoolResponse(success=True, message="device acknowledged %s" % cmd)
+        return SetBoolResponse(success=False, message="device error, disconnected or ACK timeout")
 
     def on_pump_cmd(self, msg):
         cmd = "PUMP_ON" if msg.data else "PUMP_OFF"
@@ -225,7 +238,7 @@ class AirGripHostNode(object):
                     self.handle_rx_line(text)
             except Exception as ex:
                 rospy.logwarn("Serial read failed: %s", ex)
-                self.disconnect_serial()
+                self.disconnect_serial(expected=ser)
                 time.sleep(0.2)
 
     def handle_rx_line(self, line):
@@ -240,6 +253,12 @@ class AirGripHostNode(object):
 
         if cmd in ("RSP", "EVT"):
             self.apply_status_kv(kv)
+            if cmd == "RSP":
+                with self.ser_lock:
+                    pending = self.pending.get(parsed["seq"])
+                    if pending is not None:
+                        pending[1].update(kv)
+                        pending[0].set()
         else:
             rospy.logdebug("Unknown uplink cmd=%s payload=%s", cmd, parsed["payload"])
 
@@ -248,6 +267,15 @@ class AirGripHostNode(object):
             self.status["pump"] = (kv["pump"] == "1")
         if "attach" in kv:
             self.status["attach"] = (kv["attach"] == "1")
+        for key in ("valve", "serial_link"):
+            if key in kv:
+                self.status[key] = kv[key] == "1"
+        if "system_state" in kv:
+            self.status["system_state"] = kv["system_state"]
+        elif "pump" in kv or "attach" in kv:
+            self.status["system_state"] = (
+                "SUCTION_ATTACHED" if self.status["attach"] else "SUCTION_FREE"
+            ) if self.status["pump"] else "RELEASE"
         if "v" in kv:
             try:
                 self.status["voltage"] = float(kv["v"])
@@ -268,6 +296,9 @@ class AirGripHostNode(object):
             "link": bool(self.status["link"]),
             "voltage": float(self.status["voltage"]),
             "pump": bool(self.status["pump"]),
+            "valve": bool(self.status["valve"]),
+            "serial_link": bool(self.status["serial_link"]),
+            "system_state": self.status["system_state"],
             "raw": self.status["raw"],
             "boot_mode": self.status["boot_mode"],
             "cfg": self.status["cfg"],
@@ -281,11 +312,14 @@ class AirGripHostNode(object):
         self.attach_pub.publish(Bool(data=bool(self.status["attach"])))
         self.link_pub.publish(Bool(data=bool(self.status["link"])))
         self.voltage_pub.publish(Float32(data=float(self.status["voltage"])))
+        self.pump_pub.publish(Bool(data=bool(self.status["pump"])))
+        self.valve_pub.publish(Bool(data=bool(self.status["valve"])))
+        self.state_pub.publish(String(data=self.status["system_state"]))
 
     def spin(self):
         rate = rospy.Rate(20)
         while not rospy.is_shutdown():
-            now = time.time()
+            now = time.monotonic()
 
             if self.ser is None and (now - self.last_connect_try) >= self.reconnect_interval:
                 self.last_connect_try = now
@@ -294,6 +328,10 @@ class AirGripHostNode(object):
             if self.ser is not None and (now - self.last_status_poll) >= self.status_poll_interval:
                 self.last_status_poll = now
                 self.send_cmd("GET_STATUS")
+
+            if self.ser is not None and (now - self.last_link_refresh) >= 0.25:
+                self.last_link_refresh = now
+                self.send_cmd("SET_LINK", "connected=1")
 
             rate.sleep()
 

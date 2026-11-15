@@ -70,13 +70,13 @@ class SerialWorker(threading.Thread):
     def __init__(self, app):
         super().__init__(daemon=True)
         self.app = app
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
 
     def stop(self):
-        self._stop.set()
+        self._stop_event.set()
 
     def run(self):
-        while not self._stop.is_set():
+        while not self._stop_event.is_set():
             ser = self.app.ser
             if ser is None:
                 time.sleep(0.05)
@@ -126,6 +126,11 @@ class LabGUI(tk.Tk):
             "raw": "0",
             "uptime_ms": "0",
             "fw": "N/A",
+            "valve": "N/A",
+            "serial_link": "0",
+            "system_state": "UNKNOWN",
+            "attach_on_v": "2.000",
+            "attach_off_v": "1.800",
         }
 
         self.worker = SerialWorker(self)
@@ -136,6 +141,12 @@ class LabGUI(tk.Tk):
 
         self.after(50, self._process_queues)
         self.after(800, self._refresh_ports_timer)
+        self.after(250, self._renew_link)
+
+    def _renew_link(self):
+        if self.ser is not None:
+            self.send_cmd("SET_LINK", "connected=1")
+        self.after(250, self._renew_link)
 
     def _setup_style(self):
         self.style.theme_use("clam")
@@ -207,11 +218,11 @@ class LabGUI(tk.Tk):
         ttk.Button(panel, text="GET_CONFIG", command=lambda: self.send_cmd("GET_CONFIG")).grid(row=1, column=2, sticky="we", padx=(0, 6), pady=3)
         ttk.Button(panel, text="HELP", command=lambda: self.send_cmd("HELP")).grid(row=1, column=3, sticky="we", pady=3)
 
-        ttk.Button(panel, text="启动真空泵", command=lambda: self.send_cmd("PUMP_ON")).grid(row=2, column=0, columnspan=2, sticky="we", padx=(0, 6), pady=3)
-        ttk.Button(panel, text="停止真空泵", command=lambda: self.send_cmd("PUMP_OFF")).grid(row=2, column=2, columnspan=2, sticky="we", pady=3)
+        ttk.Button(panel, text="吸取", command=lambda: self.send_cmd("PUMP_ON")).grid(row=2, column=0, columnspan=2, sticky="we", padx=(0, 6), pady=3)
+        ttk.Button(panel, text="释放", command=lambda: self.send_cmd("PUMP_OFF")).grid(row=2, column=2, columnspan=2, sticky="we", pady=3)
 
         ttk.Label(panel, text="上电模式", style="Data.TLabel").grid(row=3, column=0, sticky="w", pady=(8, 0))
-        self.boot_var = tk.StringVar(value="OFF")
+        self.boot_var = tk.StringVar(value="RESTORE")
         boot_box = ttk.Combobox(panel, textvariable=self.boot_var, width=10, state="readonly")
         boot_box["values"] = ("OFF", "ON", "RESTORE")
         boot_box.grid(row=3, column=1, sticky="w", pady=(8, 0))
@@ -237,12 +248,13 @@ class LabGUI(tk.Tk):
         lamp_wrap = ttk.Frame(panel, style="Panel.TFrame")
         lamp_wrap.pack(fill=tk.X, pady=(8, 0))
 
-        self.canvas_lamp = tk.Canvas(lamp_wrap, width=290, height=82, bg="#f4f7fa", highlightthickness=0)
+        self.canvas_lamp = tk.Canvas(lamp_wrap, width=370, height=82, bg="#f4f7fa", highlightthickness=0)
         self.canvas_lamp.pack(anchor="w")
 
-        self.lamp_pump = self._draw_lamp(22, 20, "Pump")
-        self.lamp_attach = self._draw_lamp(112, 20, "Attach")
-        self.lamp_link = self._draw_lamp(202, 20, "Link")
+        self.lamp_pump = self._draw_lamp(12, 20, "LED1")
+        self.lamp_release = self._draw_lamp(102, 20, "LED2")
+        self.lamp_attach = self._draw_lamp(192, 20, "LED3")
+        self.lamp_link = self._draw_lamp(282, 20, "Link")
 
     def _draw_lamp(self, x, y, label):
         lamp = self.canvas_lamp.create_oval(x, y, x + 28, y + 28, fill="#b4bcc6", outline="#6d7785")
@@ -266,8 +278,8 @@ class LabGUI(tk.Tk):
         self.ax.set_ylabel("Voltage (V)")
         self.ax.set_xlabel("Time (s)")
         self.line_v, = self.ax.plot([], [], color="#0b84f3", linewidth=2.1, label="Sensor V")
-        self.ax.axhline(2.0, color="#1f9d55", linestyle=":", linewidth=1.5, label="Attach ON 2.0V")
-        self.ax.axhline(1.8, color="#d94841", linestyle=":", linewidth=1.5, label="Attach OFF 1.8V")
+        self.attach_line = self.ax.axhline(2.0, color="#1f9d55", linestyle=":", linewidth=1.5, label="Attach ON 2.0V")
+        self.detach_line = self.ax.axhline(1.8, color="#d94841", linestyle=":", linewidth=1.5, label="Attach OFF 1.8V")
         self.ax.legend(loc="upper right", framealpha=0.85)
 
         self.canvas_fig = FigureCanvasTkAgg(fig, master=panel)
@@ -310,7 +322,15 @@ class LabGUI(tk.Tk):
             return
 
         try:
-            self.ser = serial.Serial(port=port, baudrate=int(self.baud_var.get()), timeout=0.2)
+            self.ser = serial.Serial(port=port, baudrate=int(self.baud_var.get()), timeout=0.1, write_timeout=0.5)
+            self.history_t.clear()
+            self.history_v.clear()
+            with self.data_lock:
+                self.rx_queue.clear()
+            self.status.update(pump="N/A", attach="N/A", valve="N/A", serial_link="0")
+            self.status_text.set("等待设备状态...")
+            self.send_cmd("SET_LINK", "connected=1")
+            self.send_cmd("GET_STATUS")
             self.conn_var.set("已连接: %s" % port)
             self._set_lamp(self.lamp_link, True, "#2a9d8f")
             self.append_log("SYS", "串口已连接 %s" % port)
@@ -320,12 +340,16 @@ class LabGUI(tk.Tk):
     def disconnect_serial(self):
         if self.ser is None:
             return
+        self.send_cmd("SET_LINK", "connected=0")
         try:
             self.ser.close()
         except Exception:
             pass
         self.ser = None
         self.conn_var.set("未连接")
+        self.status_text.set("未连接，设备状态未知")
+        for lamp in (self.lamp_pump, self.lamp_release, self.lamp_attach):
+            self._set_lamp(lamp, False, "#2a9d8f")
         self._set_lamp(self.lamp_link, False, "#2a9d8f")
         self.append_log("SYS", "串口已断开")
 
@@ -350,7 +374,9 @@ class LabGUI(tk.Tk):
 
         frame = encode_frame(seq, cmd.upper(), payload)
         try:
-            self.ser.write(frame.encode("utf-8"))
+            data = frame.encode("utf-8")
+            if self.ser.write(data) != len(data):
+                raise IOError("incomplete serial write")
             self.append_log("TX", frame.strip())
         except Exception as ex:
             self.append_log("ERR", "发送失败: %s" % ex)
@@ -386,7 +412,7 @@ class LabGUI(tk.Tk):
         self.log.see(tk.END)
 
     def _apply_payload_to_status(self, kv):
-        for k in ("pump", "attach", "boot_mode", "cfg", "v", "raw", "uptime_ms", "fw"):
+        for k in ("pump", "attach", "boot_mode", "cfg", "v", "raw", "uptime_ms", "fw", "valve", "serial_link", "system_state", "attach_on_v", "attach_off_v"):
             if k in kv:
                 self.status[k] = kv[k]
 
@@ -396,10 +422,16 @@ class LabGUI(tk.Tk):
             v = 0.0
 
         t = time.time()
-        self.history_t.append(t)
-        self.history_v.append(v)
+        if "v" in kv:
+            self.history_t.append(t)
+            self.history_v.append(v)
 
+        pump = self.status["pump"]
+        state = "等待状态" if pump not in ("0", "1") else "释放" if pump == "0" else "吸取-吸到物品" if self.status["attach"] == "1" else "吸取-未吸到物品"
         lines = [
+            "STATE     : %s" % state,
+            "GP4       : %s (1=energized)" % self.status["valve"],
+            "GP25      : %s" % self.status["serial_link"],
             "FW        : %s" % self.status["fw"],
             "CFG       : %s" % self.status["cfg"],
             "BOOT_MODE : %s" % self.status["boot_mode"],
@@ -412,6 +444,7 @@ class LabGUI(tk.Tk):
         self.status_text.set("\n".join(lines))
 
         self._set_lamp(self.lamp_pump, self.status["pump"] == "1", "#f4a261")
+        self._set_lamp(self.lamp_release, self.status["pump"] == "0", "#0b84f3")
         self._set_lamp(self.lamp_attach, self.status["attach"] == "1", "#2a9d8f")
 
     def _update_plot(self):
@@ -422,6 +455,8 @@ class LabGUI(tk.Tk):
         xs = [t - t0 for t in self.history_t]
         ys = list(self.history_v)
         self.line_v.set_data(xs, ys)
+        self.attach_line.set_ydata([float(self.status["attach_on_v"])] * 2)
+        self.detach_line.set_ydata([float(self.status["attach_off_v"])] * 2)
 
         xmin = max(0.0, xs[-1] - 30.0)
         xmax = max(30.0, xs[-1] + 1.0)
