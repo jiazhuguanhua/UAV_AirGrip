@@ -46,7 +46,7 @@ def run():
         master_fd, slave_fd = pty.openpty()
         tty.setraw(slave_fd)
         stop = threading.Event()
-        controls = {"voltage": 1.0, "reply": "OK"}
+        controls = {"voltage": 3.1, "reply": "OK"}
         with contextlib.redirect_stdout(io.StringIO()):
             controller = firmware.VacuumController()
         controller.send_line = lambda line: os.write(master_fd, line.encode())
@@ -97,7 +97,7 @@ def run():
                 assert service(True).success
                 wait_for(lambda: received.get("system_state") == "SUCTION_FREE", "suction/free state missing")
                 assert controller.pump.value() == 1 and controller.valve.value() == 0
-                controls["voltage"] = 2.2
+                controls["voltage"] = 1.35
                 wait_for(lambda: received.get("system_state") == "SUCTION_ATTACHED", "attach state missing")
                 assert service(False).success
                 wait_for(lambda: received.get("system_state") == "RELEASE", "release state missing")

@@ -256,9 +256,9 @@ class VacuumController:
         self.last_voltage = voltage
 
         prev = self.attach_state
-        if not self.attach_state and voltage >= config.ATTACH_ON_V:
+        if not self.attach_state and voltage <= config.ATTACH_ON_V:
             self.attach_state = True
-        elif self.attach_state and voltage <= config.ATTACH_OFF_V:
+        elif self.attach_state and voltage >= config.ATTACH_OFF_V:
             self.attach_state = False
 
         self.led_attach.value(1 if self.attach_state else 0)

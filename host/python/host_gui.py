@@ -129,8 +129,8 @@ class LabGUI(tk.Tk):
             "valve": "N/A",
             "serial_link": "0",
             "system_state": "UNKNOWN",
-            "attach_on_v": "2.000",
-            "attach_off_v": "1.800",
+            "attach_on_v": "1.800",
+            "attach_off_v": "2.000",
         }
 
         self.worker = SerialWorker(self)
@@ -278,8 +278,8 @@ class LabGUI(tk.Tk):
         self.ax.set_ylabel("Voltage (V)")
         self.ax.set_xlabel("Time (s)")
         self.line_v, = self.ax.plot([], [], color="#0b84f3", linewidth=2.1, label="Sensor V")
-        self.attach_line = self.ax.axhline(2.0, color="#1f9d55", linestyle=":", linewidth=1.5, label="Attach ON 2.0V")
-        self.detach_line = self.ax.axhline(1.8, color="#d94841", linestyle=":", linewidth=1.5, label="Attach OFF 1.8V")
+        self.attach_line = self.ax.axhline(1.8, color="#1f9d55", linestyle=":", linewidth=1.5, label="Attach <= 1.8V")
+        self.detach_line = self.ax.axhline(2.0, color="#d94841", linestyle=":", linewidth=1.5, label="Detach >= 2.0V")
         self.ax.legend(loc="upper right", framealpha=0.85)
 
         self.canvas_fig = FigureCanvasTkAgg(fig, master=panel)
@@ -457,6 +457,9 @@ class LabGUI(tk.Tk):
         self.line_v.set_data(xs, ys)
         self.attach_line.set_ydata([float(self.status["attach_on_v"])] * 2)
         self.detach_line.set_ydata([float(self.status["attach_off_v"])] * 2)
+        self.attach_line.set_label("Attach <= %sV" % self.status["attach_on_v"])
+        self.detach_line.set_label("Detach >= %sV" % self.status["attach_off_v"])
+        self.ax.legend(loc="upper right")
 
         xmin = max(0.0, xs[-1] - 30.0)
         xmax = max(30.0, xs[-1] + 1.0)

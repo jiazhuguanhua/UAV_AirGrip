@@ -86,8 +86,8 @@ class _HostConsolePageState extends State<HostConsolePage> {
     'valve': 'N/A',
     'system_state': 'UNKNOWN',
     'serial_link': '0',
-    'attach_on_v': '2.000',
-    'attach_off_v': '1.800',
+    'attach_on_v': '1.800',
+    'attach_off_v': '2.000',
   };
 
   SerialPort? _port;
@@ -183,9 +183,9 @@ class _HostConsolePageState extends State<HostConsolePage> {
       }
       _rxBuffer = '';
       _status.updateAll((key, value) => key == 'attach_on_v'
-          ? '2.000'
+          ? '1.800'
           : key == 'attach_off_v'
-              ? '1.800'
+              ? '2.000'
               : 'N/A');
       _history.clear();
       final reader = SerialPortReader(serial);
@@ -946,12 +946,12 @@ class _HostConsolePageState extends State<HostConsolePage> {
           extraLinesData: ExtraLinesData(
             horizontalLines: <HorizontalLine>[
               HorizontalLine(
-                  y: double.tryParse(_status['attach_on_v'] ?? '') ?? 2.0,
+                  y: double.tryParse(_status['attach_on_v'] ?? '') ?? 1.8,
                   color: const Color(0xFF1F9D55),
                   dashArray: <int>[5, 4],
                   strokeWidth: 1.5),
               HorizontalLine(
-                  y: double.tryParse(_status['attach_off_v'] ?? '') ?? 1.8,
+                  y: double.tryParse(_status['attach_off_v'] ?? '') ?? 2.0,
                   color: const Color(0xFFD94841),
                   dashArray: <int>[5, 4],
                   strokeWidth: 1.5),
@@ -1297,8 +1297,8 @@ class AirGripStatusPanel extends StatelessWidget {
       'ATTACH    : ${attachOn ? 'YES' : 'NO'}',
       'Voltage   : ${status['v']} V',
       'ADC Raw   : ${status['raw']}',
-      'Attach >= : ${status['attach_on_v']} V',
-      'Detach <= : ${status['attach_off_v']} V',
+      'Attach <= : ${status['attach_on_v']} V',
+      'Detach >= : ${status['attach_off_v']} V',
       'Uptime    : ${status['uptime_ms']} ms',
     ];
 

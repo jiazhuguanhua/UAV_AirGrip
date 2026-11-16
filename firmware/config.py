@@ -18,10 +18,10 @@ VALVE_CTRL_PIN = 4  # Low during suction, high during release.
 KEY_STOP_PIN = 15
 ADC_PIN = 26  # ADC0
 
-# ADC / sensor thresholds (voltage)
+# ADC / sensor thresholds: vacuum makes the sensor voltage fall.
 ADC_REF_VOLT = 3.3
-ATTACH_ON_V = 2.0
-ATTACH_OFF_V = 1.8
+ATTACH_ON_V = 1.8  # At or below: attached.
+ATTACH_OFF_V = 2.0  # At or above: detached; retain state between thresholds.
 
 # Polling / timing
 KEY_DEBOUNCE_MS = 35
@@ -50,7 +50,7 @@ HW_BOOT_MODE_MAP = {
 }
 
 # Human-readable version
-FW_VERSION = "1.2T"
+FW_VERSION = "1.2T.1"
 
 # Pin mode helper for low-active keys; enabling pull-up is harmless even if HW pull-up exists
 KEY_PULL_MODE = Pin.PULL_UP

@@ -165,7 +165,7 @@
 - `valve`：GP4 电平，1 为线圈通电，0 为断电。
 - `system_state`：`SUCTION_FREE` / `SUCTION_ATTACHED` / `RELEASE`。
 - `serial_link`：GP25 指示状态。
-- `attach_on_v` / `attach_off_v`：吸附成立/释放的电压门限。
+- `attach_on_v` / `attach_off_v`：吸附成立/释放的电压门限。V1.2T.1 起，`v <= attach_on_v`（默认 1.8V）判定吸到物品，`v >= attach_off_v`（默认 2.0V）判定未吸到物品，两者之间保持之前状态。
 
 `PUMP`、`KEY`、`ATTACH` 事件和泵控制应答附带完整状态，原有事件字段保留。
 LED3 与 `attach` 只取决于传感器，不受 `pump` 状态限制。

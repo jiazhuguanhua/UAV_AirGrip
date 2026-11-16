@@ -44,7 +44,10 @@ class FirmwareTests(unittest.TestCase):
         ctrl = self.controller()
         for pump in (False, True):
             ctrl.set_pump(pump)
-            for voltage, attached in ((1.7, False), (2.1, True), (1.9, True), (1.7, False)):
+            for voltage, attached in (
+                (3.1, False), (1.9, False), (1.35, True),
+                (1.9, True), (2.1, False), (1.9, False),
+            ):
                 ctrl.adc.read_u16 = lambda v=voltage: round(v / config.ADC_REF_VOLT * 65535)
                 with contextlib.redirect_stdout(io.StringIO()):
                     ctrl.sample_sensor()
@@ -102,11 +105,33 @@ class FirmwareTests(unittest.TestCase):
             (False, True, "RELEASE"), (False, False, "RELEASE"),
         ):
             ctrl.set_pump(pump)
-            ctrl.adc.read_u16 = lambda: 50000 if attached else 0
+            ctrl.adc.read_u16 = lambda: 0 if attached else 50000
             with contextlib.redirect_stdout(io.StringIO()):
                 ctrl.sample_sensor()
             self.assertEqual(ctrl.system_state(), expected)
             self.assertEqual(ctrl.led_attach.value(), int(attached))
+
+    def test_sensor_threshold_boundaries_and_events(self):
+        ctrl = self.controller()
+        ctrl.set_pump(True)
+        frames = []
+        ctrl.send_line = frames.append
+        # Align the boundaries to ADC codes, avoiding floating-point rounding.
+        with patch.object(config, "ATTACH_ON_V", 1800 / 65535.0 * config.ADC_REF_VOLT), \
+                patch.object(config, "ATTACH_OFF_V", 2000 / 65535.0 * config.ADC_REF_VOLT):
+            for raw, attached in (
+                (2001, False), (1801, False), (1800, True),
+                (1801, True), (1999, True), (2000, False), (1999, False),
+            ):
+                ctrl.adc.read_u16 = lambda value=raw: value
+                ctrl.sample_sensor()
+                self.assertEqual(ctrl.attach_state, attached, raw)
+                self.assertEqual(ctrl.led_attach.value(), int(attached))
+                self.assertIn("attach=%d" % attached, ctrl.status_payload())
+                self.assertEqual(ctrl.system_state(), "SUCTION_ATTACHED" if attached else "SUCTION_FREE")
+        self.assertEqual(len(frames), 2)
+        self.assertIn("state=ATTACHED", parse_frame(frames[0])[1]["payload"])
+        self.assertIn("state=DETACHED", parse_frame(frames[1])[1]["payload"])
 
     def test_serial_indicator_lease_and_explicit_disconnect(self):
         ctrl = self.controller()
